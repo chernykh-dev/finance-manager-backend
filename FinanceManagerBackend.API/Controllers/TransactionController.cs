@@ -90,15 +90,16 @@ public class TransactionController(
     {
         var entity = request.Adapt<Transaction>();
 
-        // Must go before the replay check: a replay must never return another user's transaction.
-        await ThrowIfNotOwnAccountAsync(entity.AccountId, cancellationToken);
-
         if (entity.Id == Guid.Empty)
         {
             entity.Id = Guid.NewGuid();
         }
 
         await using var transaction = await transactionRepository.BeginTransaction(cancellationToken);
+
+        // Serialize with account deletion and check ownership before returning any replay.
+        // A replay of an existing operation is still valid after the account was archived.
+        await LockOwnAccountAsync(entity.AccountId, cancellationToken);
 
         // Replay check goes first and must return before UpdateAccountAmountAsync:
         // the balance is changed by delta, applying it twice corrupts the account.
@@ -187,8 +188,12 @@ public class TransactionController(
         // Not part of the request: keep the stored value instead of the entity default (now).
         updatedEntity.CreatedAt = entity.CreatedAt;
 
-        // The transaction may be moved to another account: it must be the user's too.
-        await ThrowIfNotOwnAccountAsync(updatedEntity.AccountId, cancellationToken);
+        // Hold both accounts through validation and the balance changes. Opposite moves
+        // must acquire the same locks in the same order.
+        foreach (var accountId in new[] { entity.AccountId, updatedEntity.AccountId }.Distinct().Order())
+        {
+            await LockOwnAccountAsync(accountId, cancellationToken);
+        }
 
         await transactionCommonValidator.ValidateAndThrowAsync(updatedEntity, cancellationToken);
 
@@ -249,9 +254,10 @@ public class TransactionController(
     /// <summary>
     /// Another user's account is reported exactly like a missing one: the same 400 TransactionValidator returns.
     /// </summary>
-    private async Task ThrowIfNotOwnAccountAsync(Guid accountId, CancellationToken cancellationToken)
+    private async Task LockOwnAccountAsync(Guid accountId, CancellationToken cancellationToken)
     {
-        if (await IsOwnAccountAsync(accountId, cancellationToken))
+        var account = await accountRepository.GetByIdForUpdateAsync(accountId, cancellationToken);
+        if (account?.UserId == GetUserId())
         {
             return;
         }

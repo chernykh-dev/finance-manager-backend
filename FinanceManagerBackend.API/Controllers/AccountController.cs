@@ -165,7 +165,11 @@ public class AccountController(
     public async Task<IActionResult> UpdateAsync(Guid id, [FromBody] UpdateAccountRequest request,
         CancellationToken cancellationToken = default)
     {
-        var entity = await accountRepository.GetByIdReadonlyAsync(id, cancellationToken);
+        await using var transaction = await accountRepository.BeginTransaction(cancellationToken);
+
+        // The whole row is written back, so the balance must be current: the lock makes concurrent
+        // transactions of this account (atomic balance UPDATE) wait instead of being overwritten.
+        var entity = await accountRepository.GetByIdForUpdateAsync(id, cancellationToken);
 
         if (entity == null)
         {
@@ -179,7 +183,7 @@ public class AccountController(
 
         var updatedEntity = request.Adapt<Account>();
         updatedEntity.Id = id;
-        // Not part of the request: keep the stored values instead of the entity defaults.
+        // Copy server fields from the locked row so a concurrent PUT cannot undo an archive.
         updatedEntity.UserId = entity.UserId;
         updatedEntity.Status = entity.Status;
         updatedEntity.CreatedAt = entity.CreatedAt;
@@ -187,6 +191,8 @@ public class AccountController(
         await accountCommonValidator.ValidateAndThrowAsync(updatedEntity, cancellationToken);
 
         await accountRepository.UpdateAsync(updatedEntity, cancellationToken);
+
+        await transaction.CommitAsync(cancellationToken);
 
         return Ok();
     }
@@ -201,15 +207,13 @@ public class AccountController(
     [HttpDelete("{id:guid}")]
     public async Task<IActionResult> DeleteAsync(Guid id, CancellationToken cancellationToken = default)
     {
-        var entity = await accountRepository.GetByIdAsync(id, cancellationToken);
+        await using var transaction = await accountRepository.BeginTransaction(cancellationToken);
 
-        if (entity == null)
-        {
-            return NoContent();
-        }
+        // Writers lock the account before adding or moving a transaction. Check history only
+        // after acquiring the same lock, otherwise a first expense could be cascade-deleted.
+        var entity = await accountRepository.GetByIdForUpdateAsync(id, cancellationToken);
 
-        // Another user's account is reported exactly as a missing one.
-        if (entity.UserId != GetUserId())
+        if (entity == null || entity.UserId != GetUserId() || entity.Status == EStatus.Deleted)
         {
             return NoContent();
         }
@@ -224,9 +228,12 @@ public class AccountController(
         else
         {
             entity.Status = EStatus.Deleted;
+            entity.UpdatedAt = DateTimeOffset.UtcNow;
 
             await accountRepository.UpdateAsync(entity, cancellationToken);
         }
+
+        await transaction.CommitAsync(cancellationToken);
 
         return NoContent();
     }
